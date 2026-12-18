@@ -1,0 +1,15 @@
+# Dependencies & build output
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Personal local resume data (NEVER commit or push)
+data/
+*.resume.json
+*.pdf
+
+# Local environment & OS files
+.env
+.env.*
+.DS_Store
+*.log
