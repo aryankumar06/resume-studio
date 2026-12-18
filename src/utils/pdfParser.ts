@@ -10,10 +10,12 @@ import type {
 import { uid } from "../types/resume";
 import { DEFAULT_SETTINGS } from "../data/presets";
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
-  "pdfjs-dist/build/pdf.worker.min.mjs",
-  import.meta.url
-).toString();
+if (typeof window !== "undefined") {
+  pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
+    "pdfjs-dist/build/pdf.worker.min.mjs",
+    import.meta.url
+  ).toString();
+}
 
 export interface PdfParseDiagnostics {
   pageCount: number;
@@ -44,7 +46,7 @@ interface PositionedSpan {
   width: number;
   fontSize: number;
   fontName: string;
-  fontFamily: string;
+  realFontName: string;
   isBold: boolean;
   isItalic: boolean;
   url?: string;
@@ -58,6 +60,7 @@ interface VisualLine {
   fontSize: number;
   isBold: boolean;
   isItalic: boolean;
+  hasRuleBelow: boolean;
   spans: PositionedSpan[];
   fullText: string;
   leftText: string;
@@ -67,30 +70,37 @@ interface VisualLine {
 }
 
 const SECTION_HEADING_PATTERNS = [
-  /^(summary|professional summary|profile|objective|about|about me)$/i,
-  /^(skills|technical skills|core skills|core competencies|tech stack|technologies)$/i,
-  /^(experience|work experience|professional experience|employment|consulting experience|internships)$/i,
-  /^(projects|selected projects|key projects|products|products & open source|open source|personal projects)$/i,
+  /^(summary|professional summary|profile|objective|about|about me|overview)$/i,
+  /^(skills|technical skills|core skills|core competencies|tech stack|technologies|skills & tools)$/i,
+  /^(experience|work experience|professional experience|employment|consulting experience|internships|industry experience)$/i,
+  /^(projects|selected projects|key projects|personal projects|technical projects|products|open source|projects\s*&\s*open\s*source|products\s*&\s*open\s*source|ai\s*systems\s*&\s*open\s*source|open\s*source\s*&\s*projects)$/i,
   /^(education|academic background|academics)$/i,
-  /^(publications|research|papers|certifications|certificates|awards|honors|achievements|leadership|volunteering|languages|patents)$/i,
+  /^(publications|research|papers|certifications|certificates|awards|honors|achievements|leadership|volunteering|languages|patents|patents\s*&\s*publications)$/i,
 ];
 
+function stripSubsetPrefix(rawFont: string): string {
+  // Strip PDF 6-letter subset tag like "AAAAAA+Helvetica-Bold" -> "Helvetica-Bold"
+  return rawFont.replace(/^[A-Z]{6}\+/, "").trim();
+}
+
 function mapFontFamily(rawFonts: string[]): { mapped: FontFamilyId; primary: string } {
-  const joined = rawFonts.join(" ").toLowerCase();
-  const primary = rawFonts[0] || "Helvetica";
+  const cleaned = rawFonts.map(stripSubsetPrefix).filter(Boolean);
+  const primaryBase = (cleaned[0] || "Helvetica").replace(/[-,](Bold|Oblique|Italic|Regular|Medium|Light|SemiBold|MT|PS).*$/i, "").trim() || "Helvetica";
+  const joined = cleaned.join(" ").toLowerCase();
+
   if (/mono|courier|menlo|consolas|fira\s*code|jetbrains/.test(joined)) {
-    return { mapped: "mono", primary };
+    return { mapped: "mono", primary: primaryBase };
   }
   if (/garamond|palatino|baskerville|ebgaramond/.test(joined)) {
-    return { mapped: "garamond", primary };
+    return { mapped: "garamond", primary: primaryBase };
   }
   if (/georgia|times|cambria|serif|cmr|lmroman/.test(joined) && !/sans/.test(joined)) {
-    return { mapped: "georgia", primary };
+    return { mapped: "georgia", primary: primaryBase };
   }
   if (/inter|lato|roboto|segoe|sfpro|open\s*sans|calibri|source\s*sans/.test(joined)) {
-    return { mapped: "inter", primary };
+    return { mapped: "inter", primary: primaryBase };
   }
-  return { mapped: "helvetica", primary };
+  return { mapped: "helvetica", primary: primaryBase };
 }
 
 function clamp(val: number, min: number, max: number): number {
@@ -109,11 +119,9 @@ function median(values: number[]): number {
 }
 
 function cleanBrokenIconArtifacts(text: string): { cleaned: string; removedCount: number } {
-  // Remove Unicode Private Use Area icons (FontAwesome / custom icon fonts) and control chars
   const puaMatches = text.match(/[\uE000-\uF8FF\u200B-\u200D\uFEFF]/g) || [];
   let cleaned = text.replace(/[\uE000-\uF8FF\u200B-\u200D\uFEFF]/g, "").trim();
-  // Also catch common LaTeX FontAwesome OCR artifacts at token boundaries
-  const faArtifacts = cleaned.match(/(?:^|\s)[ƒï§€#](?=\s)/g) || [];
+  const faArtifacts = cleaned.match(/(?:^|\s)[ƒï§€](?=\s)/g) || [];
   cleaned = cleaned.replace(/(^|\s)[ƒï§€](?=\s)/g, "$1").replace(/\s+/g, " ").trim();
   return { cleaned, removedCount: puaMatches.length + faArtifacts.length };
 }
@@ -126,17 +134,8 @@ function stripBulletPrefix(text: string): string {
   return text.trim().replace(/^[•◦▪▫–—\-*●○‣]\s+/, "").trim();
 }
 
-function isSectionHeading(line: VisualLine, bodySize: number): boolean {
-  const txt = line.fullText.trim().replace(/:$/, "");
-  if (!txt || txt.length > 48 || isBulletLine(txt)) return false;
-  if (line.rightText.trim().length > 0) return false;
-  if (SECTION_HEADING_PATTERNS.some((re) => re.test(txt))) return true;
-  // Also recognize short standalone bold uppercase headings slightly >= body size
-  const isAllCaps = txt === txt.toUpperCase() && /[A-Z]{3,}/.test(txt);
-  if (line.isBold && isAllCaps && txt.split(/\s+/).length <= 4 && line.fontSize >= bodySize - 0.3) {
-    return true;
-  }
-  return false;
+function looksLikeContactLine(text: string): boolean {
+  return /@|https?:\/\/|github\.com|linkedin\.com|\+\d|\|\s*.*\||·/i.test(text);
 }
 
 function looksLikeDateOrLink(text: string): boolean {
@@ -149,6 +148,88 @@ function looksLikeDateOrLink(text: string): boolean {
   );
 }
 
+function isSectionHeading(line: VisualLine, bodySize: number): boolean {
+  const txt = line.fullText.trim().replace(/:$/, "");
+  if (!txt || txt.length > 52 || isBulletLine(txt)) return false;
+  if (line.rightText.trim().length > 0) return false;
+  if (looksLikeContactLine(txt)) return false;
+
+  // 1. Direct known heading match
+  if (SECTION_HEADING_PATTERNS.some((re) => re.test(txt))) return true;
+
+  // 2. Full-width horizontal divider rule directly below a short standalone heading!
+  if (line.hasRuleBelow && txt.split(/\s+/).length <= 5 && !/[.?!]$/.test(txt)) {
+    return true;
+  }
+
+  // 3. Bold uppercase short heading >= body font size
+  const isAllCaps = txt === txt.toUpperCase() && /[A-Z]{3,}/.test(txt);
+  if (line.isBold && isAllCaps && txt.split(/\s+/).length <= 4 && line.fontSize >= bodySize - 0.3) {
+    return true;
+  }
+
+  // 4. Bold heading noticeably larger than body text (e.g. >= bodySize + 0.5pt) with <= 6 words
+  if (
+    line.isBold &&
+    !line.isItalic &&
+    line.fontSize >= bodySize + 0.5 &&
+    txt.split(/\s+/).length <= 6 &&
+    !/[.,;!?]$/.test(txt)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function extractHorizontalRules(
+  opList: { fnArray: number[]; argsArray: unknown[] },
+  pageWidth: number
+): number[] {
+  const OPS = pdfjsLib.OPS;
+  let m = [1, 0, 0, 1, 0, 0];
+  const stack: number[][] = [];
+  const mult = (a: number[], b: number[]) => [
+    a[0] * b[0] + a[2] * b[1],
+    a[1] * b[0] + a[3] * b[1],
+    a[0] * b[2] + a[2] * b[3],
+    a[1] * b[2] + a[3] * b[3],
+    a[0] * b[4] + a[2] * b[5] + a[4],
+    a[1] * b[4] + a[3] * b[5] + a[5],
+  ];
+  const pt = (t: number[], x: number, y: number): [number, number] => [
+    t[0] * x + t[2] * y + t[4],
+    t[1] * x + t[3] * y + t[5],
+  ];
+
+  const ruleYs: number[] = [];
+  const minRuleWidth = pageWidth * 0.5;
+
+  for (let i = 0; i < opList.fnArray.length; i++) {
+    const fn = opList.fnArray[i];
+    const args = opList.argsArray[i] as unknown[];
+    if (fn === OPS.save) {
+      stack.push([...m]);
+    } else if (fn === OPS.restore) {
+      m = stack.pop() || [1, 0, 0, 1, 0, 0];
+    } else if (fn === OPS.transform && Array.isArray(args) && args.length === 6) {
+      m = mult(m, args as number[]);
+    } else if (fn === OPS.constructPath && Array.isArray(args)) {
+      const bbox = args[2] as ArrayLike<number> | undefined;
+      if (bbox && bbox.length === 4) {
+        const p1 = pt(m, bbox[0], bbox[1]);
+        const p2 = pt(m, bbox[2], bbox[3]);
+        const w = Math.abs(p2[0] - p1[0]);
+        const h = Math.abs(p2[1] - p1[1]);
+        if (w >= minRuleWidth && h <= 3.5) {
+          ruleYs.push((p1[1] + p2[1]) / 2);
+        }
+      }
+    }
+  }
+  return ruleYs;
+}
+
 function parseContactLine(line: VisualLine): ContactItem[] {
   const items: ContactItem[] = [];
   const rawParts = line.fullText
@@ -157,7 +238,6 @@ function parseContactLine(line: VisualLine): ContactItem[] {
     .filter(Boolean);
 
   for (const part of rawParts) {
-    // Try matching a span URL that overlaps this label
     const lowerPart = part.toLowerCase();
     const matchedSpan = line.spans.find(
       (sp) =>
@@ -169,7 +249,11 @@ function parseContactLine(line: VisualLine): ContactItem[] {
     if (!href) {
       if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(part)) {
         href = `mailto:${part}`;
-      } else if (/^(?:https?:\/\/)?(?:www\.)?(?:github\.com|linkedin\.com|x\.com|twitter\.com|[a-z0-9-]+\.(?:com|dev|io|work|in|org|ai))/i.test(part)) {
+      } else if (
+        /^(?:https?:\/\/)?(?:www\.)?(?:github\.com|linkedin\.com|x\.com|twitter\.com|[a-z0-9-]+\.(?:com|dev|io|work|in|org|ai))/i.test(
+          part
+        )
+      ) {
         href = /^https?:\/\//i.test(part) ? part : `https://${part}`;
       }
     }
@@ -178,9 +262,11 @@ function parseContactLine(line: VisualLine): ContactItem[] {
   return items;
 }
 
-export async function parseResumePdf(file: File): Promise<PdfImportResult> {
-  const arrayBuffer = await file.arrayBuffer();
-  const loadingTask = pdfjsLib.getDocument({ data: arrayBuffer });
+export async function parseResumePdfBuffer(
+  data: Uint8Array,
+  filename = "resume.pdf"
+): Promise<PdfImportResult> {
+  const loadingTask = pdfjsLib.getDocument({ data, fontExtraProperties: true });
   const pdf = await loadingTask.promise;
 
   const allLines: VisualLine[] = [];
@@ -202,10 +288,17 @@ export async function parseResumePdf(file: File): Promise<PdfImportResult> {
       pageHeight = viewport.height;
     }
 
-    const [textContent, annotations] = await Promise.all([
+    // Load operator list first so commonObjs resolves true embedded font names AND we extract horizontal rules
+    const [opList, textContent, annotations] = await Promise.all([
+      page.getOperatorList(),
       page.getTextContent(),
       page.getAnnotations(),
     ]);
+
+    const ruleYs = extractHorizontalRules(
+      opList as unknown as { fnArray: number[]; argsArray: unknown[] },
+      viewport.width
+    );
 
     const linkRects: { rect: number[]; url: string }[] = [];
     for (const ann of annotations as Array<{ subtype?: string; url?: string; rect?: number[] }>) {
@@ -216,6 +309,23 @@ export async function parseResumePdf(file: File): Promise<PdfImportResult> {
     }
 
     const styles = (textContent.styles || {}) as Record<string, { fontFamily?: string }>;
+    const resolvedFontCache = new Map<string, string>();
+    const getRealFontName = (fontName: string): string => {
+      if (resolvedFontCache.has(fontName)) return resolvedFontCache.get(fontName)!;
+      let real = "";
+      try {
+        if (page.commonObjs.has(fontName)) {
+          const fontObj = page.commonObjs.get(fontName) as { name?: string } | null;
+          if (fontObj?.name) real = fontObj.name;
+        }
+      } catch {
+        // Ignore font obj lookup failure
+      }
+      if (!real) real = styles[fontName]?.fontFamily || fontName;
+      resolvedFontCache.set(fontName, real);
+      return real;
+    };
+
     const spans: PositionedSpan[] = [];
 
     for (const rawItem of textContent.items) {
@@ -232,16 +342,14 @@ export async function parseResumePdf(file: File): Promise<PdfImportResult> {
       const y = item.transform[5];
       const fontSize = Math.hypot(item.transform[0], item.transform[1]) || item.height || 10.5;
       const fontName = item.fontName || "";
-      const styleFamily = styles[fontName]?.fontFamily || "";
-      const fontMeta = `${fontName} ${styleFamily}`.toLowerCase();
-      const isBold = /bold|semibold|demi|heavy|black|medi|\bb\b/i.test(fontMeta);
-      const isItalic = /italic|oblique|slant/i.test(fontMeta);
+      const realFontName = getRealFontName(fontName);
+      const fontMeta = `${realFontName} ${fontName} ${styles[fontName]?.fontFamily || ""}`.toLowerCase();
 
-      if (styleFamily || fontName) {
-        fontFamilyVotes.push(`${styleFamily} ${fontName}`.trim());
-      }
+      const isBold = /bold|semibold|demi|heavy|black|medi|\bbx\b/i.test(fontMeta);
+      const isItalic = /italic|oblique|slant|\bit\b/i.test(fontMeta);
 
-      // Match clickable PDF link annotation overlapping this span center
+      if (realFontName) fontFamilyVotes.push(realFontName);
+
       const midX = x + (item.width || 0) / 2;
       const midY = y + fontSize * 0.4;
       const hitLink = linkRects.find(
@@ -259,7 +367,7 @@ export async function parseResumePdf(file: File): Promise<PdfImportResult> {
         width: item.width || cleaned.length * fontSize * 0.5,
         fontSize,
         fontName,
-        fontFamily: styleFamily,
+        realFontName,
         isBold,
         isItalic,
         url: hitLink?.url,
@@ -278,7 +386,6 @@ export async function parseResumePdf(file: File): Promise<PdfImportResult> {
     for (const group of groups) {
       group.sort((a, b) => a.x - b.x);
 
-      // Detect significant horizontal column gap (>= 42pt) splitting left vs right content
       let splitIdx = -1;
       let maxGap = 0;
       for (let i = 0; i < group.length - 1; i++) {
@@ -308,7 +415,6 @@ export async function parseResumePdf(file: File): Promise<PdfImportResult> {
       const rightText = joinSpans(rightSpans);
       const fullText = rightText ? `${leftText}  ${rightText}` : leftText;
 
-      // Detect true two-column body layout risk (long non-date text in both left and right halves)
       if (
         rightText.length > 28 &&
         leftText.length > 28 &&
@@ -321,19 +427,22 @@ export async function parseResumePdf(file: File): Promise<PdfImportResult> {
       const minX = group[0].x;
       const last = group[group.length - 1];
       const maxX = last.x + last.width;
+      const lineY = group[0].y;
       const lineFontSize = median(group.map((s) => s.fontSize));
       const boldChars = group.filter((s) => s.isBold).reduce((a, s) => a + s.text.length, 0);
       const italicChars = group.filter((s) => s.isItalic).reduce((a, s) => a + s.text.length, 0);
       const totalChars = Math.max(1, fullText.length);
+      const hasRuleBelow = ruleYs.some((ry) => lineY - ry >= 0.5 && lineY - ry <= 12);
 
       allLines.push({
         page: p,
-        y: group[0].y,
+        y: lineY,
         minX,
         maxX,
         fontSize: lineFontSize,
         isBold: boldChars / totalChars >= 0.55,
         isItalic: italicChars / totalChars >= 0.55,
+        hasRuleBelow,
         spans: group,
         fullText,
         leftText,
@@ -355,40 +464,51 @@ export async function parseResumePdf(file: File): Promise<PdfImportResult> {
   const detectedBodySize = bodyFontSizes.length
     ? roundStep(clamp(median(bodyFontSizes), 9.0, 12.0), 0.25)
     : 10.5;
-  const detectedMarginPt = bodyMinXs.length
-    ? Math.min(...bodyMinXs.filter((x) => x >= 18 && x <= 90))
-    : 36;
+  const validMinXs = bodyMinXs.filter((x) => x >= 18 && x <= 90);
+  const detectedMarginPt = validMinXs.length ? Math.min(...validMinXs) : 36;
   const detectedMarginIn = Number.isFinite(detectedMarginPt)
     ? roundStep(clamp(detectedMarginPt / 72, 0.35, 1.0), 0.05)
     : 0.5;
 
-  // Estimate line height from consecutive close lines on page 1
-  const lineDeltas: number[] = [];
+  // Estimate true line-height from wrapped body lines (excluding inter-bullet/entry gaps)
+  const wrappedDeltas: number[] = [];
+  const allCloseDeltas: number[] = [];
   for (let i = 1; i < allLines.length; i++) {
-    if (allLines[i].page === allLines[i - 1].page) {
-      const dy = allLines[i - 1].y - allLines[i].y;
-      if (dy >= detectedBodySize * 1.0 && dy <= detectedBodySize * 1.55) {
-        lineDeltas.push(dy);
+    const prev = allLines[i - 1];
+    const cur = allLines[i];
+    if (cur.page !== prev.page) continue;
+    const dy = prev.y - cur.y;
+    if (dy >= detectedBodySize * 1.0 && dy <= detectedBodySize * 1.55) {
+      allCloseDeltas.push(dy);
+      if (
+        !cur.isBold &&
+        !prev.isBold &&
+        !isBulletLine(cur.fullText) &&
+        Math.abs(cur.minX - prev.minX) <= 14
+      ) {
+        wrappedDeltas.push(dy);
       }
     }
   }
-  const detectedLineHeight = lineDeltas.length
-    ? roundStep(clamp(median(lineDeltas) / detectedBodySize, 1.08, 1.4), 0.02)
+  const deltaSource = wrappedDeltas.length >= 3 ? wrappedDeltas : allCloseDeltas;
+  const detectedLineHeight = deltaSource.length
+    ? roundStep(clamp(median(deltaSource) / detectedBodySize, 1.08, 1.4), 0.02)
     : 1.22;
 
   const { mapped: mappedFont, primary: detectedFontRaw } = mapFontFamily(fontFamilyVotes);
   const paperSize = pageHeight / pageWidth > 1.35 ? "a4" : "letter";
 
   /* ---------- STRUCTURE EXTRACTION ---------- */
-  // Identify where the first section starts
-  let firstSectionIdx = allLines.findIndex((line, idx) => idx > 0 && isSectionHeading(line, detectedBodySize));
+  let firstSectionIdx = allLines.findIndex(
+    (line, idx) => idx > 0 && isSectionHeading(line, detectedBodySize)
+  );
   if (firstSectionIdx === -1) {
     firstSectionIdx = Math.min(4, allLines.length);
   }
 
   const headerLines = allLines.slice(0, firstSectionIdx);
   const nameLine = headerLines[0];
-  const fullName = nameLine ? nameLine.fullText : file.name.replace(/\.pdf$/i, "");
+  const fullName = nameLine ? nameLine.fullText : filename.replace(/\.pdf$/i, "");
   const nameCenter = nameLine ? (nameLine.minX + nameLine.maxX) / 2 : pageWidth / 2;
   const headerAlignment: "center" | "left" =
     Math.abs(nameCenter - pageWidth / 2) <= 48 ? "center" : "left";
@@ -399,8 +519,7 @@ export async function parseResumePdf(file: File): Promise<PdfImportResult> {
   for (let i = 1; i < headerLines.length; i++) {
     const hl = headerLines[i];
     const hasContactSignal =
-      /@|https?:\/\/|github\.com|linkedin\.com|\+\d|\|\s*|·|\d{7,}/i.test(hl.fullText) ||
-      hl.spans.some((s) => Boolean(s.url));
+      looksLikeContactLine(hl.fullText) || hl.spans.some((s) => Boolean(s.url));
 
     if (!hasContactSignal && !headline && hl.fullText.length <= 60) {
       headline = hl.fullText;
@@ -433,7 +552,7 @@ export async function parseResumePdf(file: File): Promise<PdfImportResult> {
     const lines = block.lines;
 
     // 1. Summary / Prose section
-    if (/^(summary|professional summary|profile|objective|about)/i.test(title)) {
+    if (/^(summary|professional summary|profile|objective|about|overview)/i.test(title)) {
       return {
         id: uid("sec"),
         title,
@@ -456,7 +575,6 @@ export async function parseResumePdf(file: File): Promise<PdfImportResult> {
             value: clean.slice(colonIdx + 1).trim(),
           });
         } else if (skills.length > 0) {
-          // Wrapped continuation line of previous skill row
           skills[skills.length - 1].value = `${skills[skills.length - 1].value} ${clean}`.trim();
         } else {
           skills.push({ id: uid("sk"), label: "Skills", value: clean });
@@ -471,7 +589,7 @@ export async function parseResumePdf(file: File): Promise<PdfImportResult> {
       };
     }
 
-    // 3. Entries section (Experience, Projects, Education, Awards, Consulting, etc.)
+    // 3. Entries section (Experience, Projects & Open Source, Education, Awards, etc.)
     const entries: ResumeEntry[] = [];
     let currentEntry: ResumeEntry | null = null;
 
@@ -481,7 +599,7 @@ export async function parseResumePdf(file: File): Promise<PdfImportResult> {
 
       if (isBulletLine(txt)) {
         if (!currentEntry) {
-          currentEntry = { id: uid("e"), title: title, rightTop: "", subtitle: "", bullets: [] };
+          currentEntry = { id: uid("e"), title, rightTop: "", subtitle: "", bullets: [] };
           entries.push(currentEntry);
         }
         currentEntry.bullets.push({ id: uid("b"), text: stripBulletPrefix(txt) });
@@ -491,25 +609,29 @@ export async function parseResumePdf(file: File): Promise<PdfImportResult> {
       const prevLine = idx > 0 ? lines[idx - 1] : null;
       const dyFromPrev =
         prevLine && prevLine.page === l.page ? prevLine.y - l.y : detectedBodySize * 2;
-      const isTightContinuation =
+
+      // Continuation of previous bullet line (must NOT be bold or italic header/subtitle)
+      const isTightBulletContinuation =
         currentEntry &&
         currentEntry.bullets.length > 0 &&
         !l.isBold &&
+        !l.isItalic &&
         !l.rightText &&
         dyFromPrev <= detectedBodySize * 1.55;
 
-      if (isTightContinuation && currentEntry) {
+      if (isTightBulletContinuation && currentEntry) {
         const lastBullet = currentEntry.bullets[currentEntry.bullets.length - 1];
         lastBullet.text = `${lastBullet.text} ${txt}`.replace(/\s+/g, " ").trim();
         continue;
       }
 
-      // Check if this line is a subtitle row immediately following an entry's title row
+      // Subtitle row immediately below a bold entry title: italic OR non-bold (never bold!)
       const isSubtitleRow =
         currentEntry &&
         currentEntry.bullets.length === 0 &&
         !currentEntry.subtitle &&
-        (l.isItalic || (!l.isBold && dyFromPrev <= detectedBodySize * 1.7));
+        !l.isBold &&
+        (l.isItalic || dyFromPrev <= detectedBodySize * 1.75);
 
       if (isSubtitleRow && currentEntry) {
         currentEntry.subtitle = l.leftText;
@@ -520,7 +642,7 @@ export async function parseResumePdf(file: File): Promise<PdfImportResult> {
         continue;
       }
 
-      // Check inline "Title | Tech Stack" project heading pattern
+      // Inline "Title | Tech Stack" project heading pattern
       if (!l.rightText && txt.includes("|") && l.leftText.split("|").length === 2) {
         const [pTitle, pStack] = txt.split("|").map((s) => s.trim());
         currentEntry = {
@@ -535,7 +657,7 @@ export async function parseResumePdf(file: File): Promise<PdfImportResult> {
         continue;
       }
 
-      // New entry header
+      // New entry title row
       currentEntry = {
         id: uid("e"),
         title: l.leftText,
@@ -624,4 +746,9 @@ export async function parseResumePdf(file: File): Promise<PdfImportResult> {
         .join("\n"),
     },
   };
+}
+
+export async function parseResumePdf(file: File): Promise<PdfImportResult> {
+  const arrayBuffer = await file.arrayBuffer();
+  return parseResumePdfBuffer(new Uint8Array(arrayBuffer), file.name);
 }
