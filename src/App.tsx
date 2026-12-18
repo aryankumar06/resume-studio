@@ -321,7 +321,7 @@ export function App() {
             <Copy size={14} />
           </button>
           <button type="button" className="btn" title="Import resume.pdf, JSON, LaTeX, or text" onClick={() => setShowImport(true)}>
-            <Upload size={13} /> Import PDF
+            <Upload size={13} /> Import
           </button>
           <button
             type="button"

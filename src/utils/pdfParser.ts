@@ -98,7 +98,7 @@ function clamp(val: number, min: number, max: number): number {
 }
 
 function roundStep(val: number, step: number): number {
-  return Math.round(val / step) * step;
+  return Number((Math.round(val / step) * step).toFixed(2));
 }
 
 function median(values: number[]): number {
@@ -346,8 +346,6 @@ export async function parseResumePdf(file: File): Promise<PdfImportResult> {
         bodyFontSizes.push(lineFontSize);
         if (!isBulletLine(fullText)) {
           bodyMinXs.push(minX);
-        } else {
-          bodyMinXs.push(Math.max(18, minX - 12));
         }
       }
     }
